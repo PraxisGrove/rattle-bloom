@@ -1,0 +1,367 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-bloom`: Pure-Rattle Probabilistic Membership Filters.
+//!
+//! Implements:
+//! - Cache-line **Blocked Bloom Filter** (512-bit / 64-byte SIMD-friendly blocks)
+//! - Auto-expanding **Scalable Bloom Filter**
+//! - Deletable 4-bit **Counting Bloom Filter**
+//! - Static **XOR-8 Filter** (peeling hypergraph construction, ~1.23x space, 0 false negatives)
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::vec::Vec;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BloomError {
+    BuildFailed,
+    EmptyInput,
+}
+
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn hash_pair(data: &[u8], seed: u64) -> (u64, u64) {
+    let mut h1 = 0xCBF2_9CE4_8422_2325u64 ^ splitmix64(seed);
+    let mut h2 = 0x1000_0000_01B3_u64 ^ splitmix64(seed.wrapping_add(1));
+    for &b in data {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x1000_0000_01B3);
+        h2 = h2.rotate_left(7) ^ (b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    (splitmix64(h1), splitmix64(h2) | 1)
+}
+
+/// 512-bit cache-line Blocked Bloom Filter (1 cache-line access per lookup).
+#[derive(Clone, Debug)]
+pub struct BlockedBloomFilter {
+    blocks: Vec<[u64; 8]>,
+    k: usize,
+    seed: u64,
+    items: usize,
+}
+
+impl BlockedBloomFilter {
+    pub fn with_capacity(expected_items: usize, bits_per_item: usize, k: usize, seed: u64) -> BlockedBloomFilter {
+        let total_bits = expected_items.max(16).saturating_mul(bits_per_item.max(8));
+        let num_blocks = total_bits.div_ceil(512).max(1);
+        BlockedBloomFilter {
+            blocks: vec![[0u64; 8]; num_blocks],
+            k: k.clamp(2, 16),
+            seed,
+            items: 0,
+        }
+    }
+
+    pub fn insert(&mut self, key: &[u8]) {
+        let (h1, h2) = hash_pair(key, self.seed);
+        let n = self.blocks.len();
+        let blk = &mut self.blocks[(h1 as usize) % n];
+        for i in 0..self.k {
+            let bit = (h1.wrapping_add((i as u64).wrapping_mul(h2)) >> 16) as usize & 511;
+            blk[bit >> 6] |= 1u64 << (bit & 63);
+        }
+        self.items += 1;
+    }
+
+    pub fn contains(&self, key: &[u8]) -> bool {
+        let (h1, h2) = hash_pair(key, self.seed);
+        let blk = &self.blocks[(h1 as usize) % self.blocks.len()];
+        for i in 0..self.k {
+            let bit = (h1.wrapping_add((i as u64).wrapping_mul(h2)) >> 16) as usize & 511;
+            if (blk[bit >> 6] & (1u64 << (bit & 63))) == 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn len(&self) -> usize {
+        self.items
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items == 0
+    }
+}
+
+/// Auto-growing Scalable Bloom Filter that spawns tighter tiers as capacity fills.
+#[derive(Clone, Debug)]
+pub struct ScalableBloomFilter {
+    tiers: Vec<(BlockedBloomFilter, usize)>,
+    total_items: usize,
+}
+
+impl ScalableBloomFilter {
+    pub fn new(initial_capacity: usize) -> ScalableBloomFilter {
+        let cap = initial_capacity.max(32);
+        ScalableBloomFilter {
+            tiers: vec![(BlockedBloomFilter::with_capacity(cap, 10, 6, 0x517C_C1B7), cap)],
+            total_items: 0,
+        }
+    }
+
+    pub fn insert(&mut self, key: &[u8]) {
+        if self.contains(key) {
+            return;
+        }
+        let need_new = {
+            let (last, cap) = self.tiers.last().unwrap();
+            last.len() >= *cap
+        };
+        if need_new {
+            let tier_idx = self.tiers.len();
+            let next_cap = self.tiers.last().unwrap().1.saturating_mul(2);
+            let bpi = 10 + tier_idx * 2;
+            let k = (6 + tier_idx).min(14);
+            self.tiers.push((
+                BlockedBloomFilter::with_capacity(next_cap, bpi, k, 0x517C_C1B7u64.wrapping_add(tier_idx as u64 * 97)),
+                next_cap,
+            ));
+        }
+        self.tiers.last_mut().unwrap().0.insert(key);
+        self.total_items += 1;
+    }
+
+    pub fn contains(&self, key: &[u8]) -> bool {
+        self.tiers.iter().any(|(f, _)| f.contains(key))
+    }
+
+    pub fn tier_count(&self) -> usize {
+        self.tiers.len()
+    }
+
+    pub fn len(&self) -> usize {
+        self.total_items
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.total_items == 0
+    }
+}
+
+/// Deletable 4-bit Counting Bloom Filter (counters saturate at 15).
+#[derive(Clone, Debug)]
+pub struct CountingBloomFilter {
+    nibbles: Vec<u8>,
+    slots: usize,
+    k: usize,
+    seed: u64,
+}
+
+impl CountingBloomFilter {
+    pub fn new(num_slots: usize, k: usize, seed: u64) -> CountingBloomFilter {
+        let slots = num_slots.max(64);
+        CountingBloomFilter {
+            nibbles: vec![0u8; slots.div_ceil(2)],
+            slots,
+            k: k.clamp(2, 12),
+            seed,
+        }
+    }
+
+    fn get_counter(&self, idx: usize) -> u8 {
+        let b = self.nibbles[idx >> 1];
+        if (idx & 1) == 0 { b & 0x0F } else { b >> 4 }
+    }
+
+    fn set_counter(&mut self, idx: usize, val: u8) {
+        let v = val.min(15);
+        let slot = &mut self.nibbles[idx >> 1];
+        if (idx & 1) == 0 {
+            *slot = (*slot & 0xF0) | v;
+        } else {
+            *slot = (*slot & 0x0F) | (v << 4);
+        }
+    }
+
+    pub fn insert(&mut self, key: &[u8]) {
+        let (h1, h2) = hash_pair(key, self.seed);
+        for i in 0..self.k {
+            let idx = (h1.wrapping_add((i as u64).wrapping_mul(h2)) as usize) % self.slots;
+            let c = self.get_counter(idx);
+            if c < 15 {
+                self.set_counter(idx, c + 1);
+            }
+        }
+    }
+
+    pub fn remove(&mut self, key: &[u8]) -> bool {
+        if !self.contains(key) {
+            return false;
+        }
+        let (h1, h2) = hash_pair(key, self.seed);
+        for i in 0..self.k {
+            let idx = (h1.wrapping_add((i as u64).wrapping_mul(h2)) as usize) % self.slots;
+            let c = self.get_counter(idx);
+            if c > 0 && c < 15 {
+                self.set_counter(idx, c - 1);
+            }
+        }
+        true
+    }
+
+    pub fn contains(&self, key: &[u8]) -> bool {
+        let (h1, h2) = hash_pair(key, self.seed);
+        for i in 0..self.k {
+            let idx = (h1.wrapping_add((i as u64).wrapping_mul(h2)) as usize) % self.slots;
+            if self.get_counter(idx) == 0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Static 8-bit XOR Filter (`Xor8Filter`): ~1.23x bytes/key, ~0.39% FPR, 0 false negatives.
+#[derive(Clone, Debug)]
+pub struct Xor8Filter {
+    seed: u64,
+    block_len: usize,
+    fingerprints: Vec<u8>,
+}
+
+impl Xor8Filter {
+    pub fn build(keys: &[u64]) -> Result<Xor8Filter, BloomError> {
+        if keys.is_empty() {
+            return Err(BloomError::EmptyInput);
+        }
+        // Deduplicate keys so peeling succeeds cleanly
+        let mut uniq: Vec<u64> = keys.to_vec();
+        uniq.sort_unstable();
+        uniq.dedup();
+        let n = uniq.len();
+        let cap = ((n as f64) * 1.23 + 32.0) as usize;
+        let block_len = cap.div_ceil(3).max(4);
+        let total = block_len * 3;
+
+        for attempt in 0u64..64 {
+            let seed = splitmix64(0xABCD_1234_5678_0000u64.wrapping_add(attempt));
+            let mut xor_mask = vec![0u64; total];
+            let mut counts = vec![0u32; total];
+
+            for &k in &uniq {
+                let h = splitmix64(k ^ seed);
+                let (i0, i1, i2) = Self::indices(h, block_len);
+                xor_mask[i0] ^= h;
+                counts[i0] += 1;
+                xor_mask[i1] ^= h;
+                counts[i1] += 1;
+                xor_mask[i2] ^= h;
+                counts[i2] += 1;
+            }
+
+            let mut queue: Vec<usize> = Vec::with_capacity(n);
+            for (i, &c) in counts.iter().enumerate() {
+                if c == 1 {
+                    queue.push(i);
+                }
+            }
+
+            let mut stack: Vec<(u64, usize)> = Vec::with_capacity(n);
+            let mut head = 0usize;
+            while head < queue.len() {
+                let idx = queue[head];
+                head += 1;
+                if counts[idx] != 1 {
+                    continue;
+                }
+                let h = xor_mask[idx];
+                stack.push((h, idx));
+                let (i0, i1, i2) = Self::indices(h, block_len);
+                for &j in &[i0, i1, i2] {
+                    xor_mask[j] ^= h;
+                    counts[j] -= 1;
+                    if counts[j] == 1 {
+                        queue.push(j);
+                    }
+                }
+            }
+
+            if stack.len() == n {
+                let mut fp = vec![0u8; total];
+                while let Some((h, idx)) = stack.pop() {
+                    let (i0, i1, i2) = Self::indices(h, block_len);
+                    let f = Self::fingerprint(h);
+                    fp[idx] = f ^ fp[i0] ^ fp[i1] ^ fp[i2];
+                }
+                return Ok(Xor8Filter {
+                    seed,
+                    block_len,
+                    fingerprints: fp,
+                });
+            }
+        }
+        Err(BloomError::BuildFailed)
+    }
+
+    #[inline]
+    fn indices(h: u64, block_len: usize) -> (usize, usize, usize) {
+        let r0 = ((h as u32) as usize) % block_len;
+        let r1 = (((h >> 21) as u32) as usize) % block_len + block_len;
+        let r2 = (((h >> 42) as u32) as usize) % block_len + 2 * block_len;
+        (r0, r1, r2)
+    }
+
+    #[inline]
+    fn fingerprint(h: u64) -> u8 {
+        (h ^ (h >> 32)) as u8
+    }
+
+    pub fn contains(&self, key: u64) -> bool {
+        let h = splitmix64(key ^ self.seed);
+        let (i0, i1, i2) = Self::indices(h, self.block_len);
+        (self.fingerprints[i0] ^ self.fingerprints[i1] ^ self.fingerprints[i2]) == Self::fingerprint(h)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocked_scalable_counting_and_xor8_filters_zero_false_negatives() {
+        let mut bf = BlockedBloomFilter::with_capacity(500, 12, 6, 42);
+        let mut sbf = ScalableBloomFilter::new(64);
+        let mut cbf = CountingBloomFilter::new(4096, 5, 99);
+        let mut xor_keys = Vec::new();
+
+        for i in 0u64..300 {
+            let k = format!("item-{:05}", i);
+            bf.insert(k.as_bytes());
+            sbf.insert(k.as_bytes());
+            cbf.insert(k.as_bytes());
+            xor_keys.push(i * 17 + 3);
+        }
+        assert!(sbf.tier_count() >= 3);
+
+        let xor8 = Xor8Filter::build(&xor_keys).unwrap();
+        for i in 0u64..300 {
+            let k = format!("item-{:05}", i);
+            assert!(bf.contains(k.as_bytes()));
+            assert!(sbf.contains(k.as_bytes()));
+            assert!(cbf.contains(k.as_bytes()));
+            assert!(xor8.contains(i * 17 + 3));
+        }
+
+        // Deletable counting bloom filter
+        assert!(cbf.remove(b"item-00042"));
+        assert!(!cbf.contains(b"item-00042"));
+
+        // Empirical false-positive sanity on XOR-8 (~0.4%)
+        let mut fp = 0usize;
+        for i in 10_000u64..11_000 {
+            if xor8.contains(i * 17 + 3) {
+                fp += 1;
+            }
+        }
+        assert!(fp < 20, "unexpectedly high XOR-8 FPR: {}/1000", fp);
+    }
+}
